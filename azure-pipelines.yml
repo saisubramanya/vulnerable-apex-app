@@ -1,151 +1,23 @@
-# Manual trigger only (no automatic CI/PR triggers)
-trigger: none
-pr: none
+trigger:
+  - main
 
 pool:
   vmImage: 'ubuntu-latest'
 
-parameters:
-  - name: targetUrl
-    displayName: 'Target Staging/QA URL to Scan'
-    type: string
-    default: 'https://zero.webappsecurity.com'
-  - name: scanType
-    displayName: 'OWASP ZAP Scan Mode'
-    type: string
-    default: 'baseline'
-    values:
-      - baseline   # Fast passive scan (~1-2 mins, safe for CI/CD)
-      - full       # Deep active attack scan (longer, intrusive - staging only)
-      - api        # OpenAPI / Swagger / GraphQL scan
+steps:
+  # 1. Initialize CodeQL database
+  - task: AdvancedSecurity-Codeql-Init@1
+    displayName: 'Initialize CodeQL'
+    inputs:
+      languages: 'javascript' # Options: csharp, cpp, go, java, javascript, python, ruby, rust, swift
 
-variables:
-  # Set to 'true' to fail the pipeline if OWASP ZAP detects High-risk vulnerabilities
-  - name: FAIL_ON_HIGH_ALERTS
-    value: 'true'
+  # 2. Build your application (Required ONLY for compiled languages like C#, Java, C++, Go)
+  # Skip this step if scanning interpreted languages like Python, JavaScript, or Ruby.
 
-stages:
-  - stage: OWASP_ZAP_DAST_Scan
-    displayName: 'OWASP ZAP Dynamic Security Scan (DAST)'
-    jobs:
-      - job: RunZapScan
-        displayName: 'Execute OWASP ZAP Scan'
-        timeoutInMinutes: 60
-        steps:
-          - checkout: none
+  # 3. Optional: Run Dependency Scanning
+  - task: AdvancedSecurity-Dependency-Scanning@1
+    displayName: 'Dependency Scanning'
 
-          - bash: |
-              set -euo pipefail
-
-              REPORT_DIR="$(Build.ArtifactStagingDirectory)/zap-reports"
-              mkdir -p "$REPORT_DIR"
-              # Grant write access so ZAP's internal container user can write report files cleanly
-              chmod -R 777 "$REPORT_DIR"
-
-              TARGET="${{ parameters.targetUrl }}"
-              MODE="${{ parameters.scanType }}"
-
-              echo "Starting OWASP ZAP ($MODE scan) against: $TARGET"
-
-              # Pull official ZAP stable image
-              docker pull ghcr.io/zaproxy/zaproxy:stable
-
-              # Select scan script based on parameter
-              if [ "$MODE" == "full" ]; then
-                ZAP_SCRIPT="zap-full-scan.py"
-              elif [ "$MODE" == "api" ]; then
-                ZAP_SCRIPT="zap-api-scan.py -f openapi"
-              else
-                ZAP_SCRIPT="zap-baseline.py"
-              fi
-
-              # Run ZAP scan (-I ignores exit code 2 warnings so we can inspect & publish reports first)
-              set +e
-              docker run --rm \
-                -v "$REPORT_DIR:/zap/wrk:rw" \
-                -t ghcr.io/zaproxy/zaproxy:stable \
-                $ZAP_SCRIPT \
-                -t "$TARGET" \
-                -r "zap-report.html" \
-                -J "zap-report.json" \
-                -w "zap-report.md" \
-                -x "zap-junit.xml" \
-                -I
-              ZAP_EXIT=$?
-              set -e
-
-              echo "OWASP ZAP finished with raw exit code: $ZAP_EXIT"
-
-              # Exit code 3 indicates a tool/network failure (e.g., unreachable target URL)
-              if [ "$ZAP_EXIT" -eq 3 ]; then
-                echo "##[error]OWASP ZAP failed to reach or scan target URL: $TARGET"
-                exit 1
-              fi
-
-              # Parse JSON report to summarize High/Medium/Low alerts & enforce gate
-              python3 - <<'EOF'
-              import json, os, sys
-
-              report_file = os.path.join(os.environ["BUILD_ARTIFACTSTAGINGDIRECTORY"], "zap-reports", "zap-report.json")
-              fail_on_high = os.environ.get("FAIL_ON_HIGH_ALERTS", "true").lower() == "true"
-
-              if not os.path.exists(report_file):
-                  print("##[warning]ZAP JSON report was not generated.")
-                  sys.exit(0)
-
-              with open(report_file, "r", encoding="utf-8") as f:
-                  data = json.load(f)
-
-              high_count = 0
-              med_count = 0
-              low_count = 0
-
-              print("==================================================")
-              print("OWASP ZAP SECURITY SCAN SUMMARY")
-              print("==================================================")
-
-              for site in data.get("site", []):
-                  for alert in site.get("alerts", []):
-                      risk_code = str(alert.get("riskcode", "0"))
-                      name = alert.get("name", "Unknown Alert")
-                      count = len(alert.get("instances", []))
-
-                      if risk_code == "3":
-                          high_count += 1
-                          print(f"[HIGH]   {name} ({count} instance(s))")
-                          lvl = "error" if fail_on_high else "warning"
-                          print(f"##vso[task.logissue type={lvl}]OWASP ZAP HIGH: {name} ({count} instances)")
-                      elif risk_code == "2":
-                          med_count += 1
-                          print(f"[MEDIUM] {name} ({count} instance(s))")
-                      elif risk_code == "1":
-                          low_count += 1
-                          print(f"[LOW]    {name} ({count} instance(s))")
-
-              print("--------------------------------------------------")
-              print(f"Totals -> High: {high_count} | Medium: {med_count} | Low: {low_count}")
-              print("==================================================")
-
-              if high_count > 0 and fail_on_high:
-                  print(f"##[error]DAST Gate Failed: {high_count} High-risk vulnerability category(s) found!")
-                  sys.exit(1)
-              EOF
-            env:
-              FAIL_ON_HIGH_ALERTS: $(FAIL_ON_HIGH_ALERTS)
-            displayName: 'Run OWASP ZAP Container & Evaluate Alerts'
-
-          # Publish JUnit XML so ZAP findings appear natively in the Azure DevOps 'Tests' tab
-          - task: PublishTestResults@2
-            condition: always()
-            inputs:
-              testResultsFormat: 'JUnit'
-              testResultsFiles: '$(Build.ArtifactStagingDirectory)/zap-reports/zap-junit.xml'
-              testRunTitle: 'OWASP ZAP DAST Scan Results'
-              failTaskOnFailedTests: false
-            displayName: 'Publish ZAP Results to Tests Tab'
-
-          # Publish full HTML, Markdown, and JSON reports as downloadable artifacts
-          - publish: $(Build.ArtifactStagingDirectory)/zap-reports
-            artifact: OwaspZapReports
-            condition: always()
-            displayName: 'Publish OWASP ZAP HTML & JSON Reports'
+  # 4. Run CodeQL Analysis
+  - task: AdvancedSecurity-Codeql-Analyze@1
+    displayName: 'Perform CodeQL Analysis'
