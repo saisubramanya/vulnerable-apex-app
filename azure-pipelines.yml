@@ -9,7 +9,7 @@ parameters:
   - name: targetUrl
     displayName: 'Target Staging/QA URL to Scan'
     type: string
-    default: 'https://azurewebsites.net'
+    default: 'https://zero.webappsecurity.com'
   - name: scanType
     displayName: 'OWASP ZAP Scan Mode'
     type: string
