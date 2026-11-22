@@ -1,0 +1,25 @@
+trigger:
+- main
+
+pool:
+  vmImage: 'windows-latest' # Windows is often preferred for legacy CX SAST plugins, but check your runner requirements
+
+steps:
+- task: cx-scan@2
+  inputs:
+    # Connection configuration
+    CheckmarxService: 'YourCxSASTServiceConnection' # Name of your Checkmarx SAST service connection
+    
+    # Scan settings
+    projectName: 'AzureDevOps_$(Build.Repository.Name)'
+    team: '\CxServer\YourTeam' # Specify your Checkmarx team path
+    preset: 'Checkmarx Default' # The scanning ruleset preset
+    
+    # Vulnerability thresholds (Optional: controls pipeline failure)
+    vulnerabilityThreshold: true
+    high: '0'   # Fail pipeline if any High vulnerabilities are found
+    medium: '5' # Fail pipeline if more than 5 Medium vulnerabilities are found
+    
+    # Scan management
+    fsaCheck: false # Set to true if you are also running Dependency/SCA scanning
+    synchronous: true # Set to true if you want the pipeline to wait for results
