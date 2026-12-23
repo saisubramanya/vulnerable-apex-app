@@ -2,22 +2,109 @@ trigger:
   - main
 
 pool:
-  vmImage: 'ubuntu-latest'
+  name: 'Default'
+  demands:
+    - Agent.OS -equals Linux
 
 steps:
-  # 1. Initialize CodeQL database
-  - task: AdvancedSecurity-Codeql-Init@1
-    displayName: 'Initialize CodeQL'
+  - checkout: self
+    fetchDepth: 0
+    displayName: 'Checkout Full Repository History'
+
+  # 1. Auto-discover all tool paths dynamically without hardcoded paths
+  - bash: |
+      resolve_tool() {
+        local tool="$1"
+        if command -v "$tool" >/dev/null 2>&1; then
+          echo "$tool found at: $(command -v "$tool")"
+        else
+          local found_path
+          found_path=$(find /usr /opt /home /snap -name "$tool" -type f -executable 2>/dev/null | head -n 1)
+          if [ -n "$found_path" ]; then
+            local tool_dir
+            tool_dir=$(dirname "$found_path")
+            echo "$tool discovered at: $found_path (adding $tool_dir to PATH)"
+            echo "##vso[task.prependpath]$tool_dir"
+          else
+            echo "##[warning]$tool was not found anywhere on the agent."
+          fi
+        fi
+      }
+
+      resolve_tool trivy
+      resolve_tool trufflehog
+      resolve_tool mvn
+      resolve_tool java
+      resolve_tool sf
+    displayName: 'Auto-Discover Agent Tool Paths'
+
+  # 2. Verify all discovered tools
+  - bash: |
+      trivy --version
+      trufflehog --version
+      mvn --version || true
+      java -version
+      sf --version
+      sf plugins --core
+    displayName: 'Verify Discovered Tools'
+
+  # 3. Run TruffleHog Secret Scan
+  - bash: |
+      mkdir -p "$(Build.ArtifactStagingDirectory)/security-reports"
+      
+      trufflehog git file://. \
+        --only-verified \
+        --json > "$(Build.ArtifactStagingDirectory)/security-reports/trufflehog-report.json"
+      
+      echo "=== TruffleHog Scan Results ==="
+      cat "$(Build.ArtifactStagingDirectory)/security-reports/trufflehog-report.json"
+    displayName: 'Run TruffleHog Secret Scan'
+    continueOnError: true
+
+  # 4. Run Trivy Filesystem Vulnerability & Misconfiguration Scan
+  - bash: |
+      mkdir -p "$(Build.ArtifactStagingDirectory)/security-reports"
+
+      if [ -f "pom.xml" ]; then
+        echo "Populating local Maven cache..."
+        mvn dependency:resolve -B || true
+      fi
+
+      trivy fs . \
+        --scanners vuln,misconfig \
+        --severity HIGH,CRITICAL \
+        --offline-scan \
+        --format table \
+        --output "$(Build.ArtifactStagingDirectory)/security-reports/trivy-report.txt" || true
+
+      echo "=== Trivy Scan Results ==="
+      if [ -f "$(Build.ArtifactStagingDirectory)/security-reports/trivy-report.txt" ]; then
+        cat "$(Build.ArtifactStagingDirectory)/security-reports/trivy-report.txt"
+      else
+        echo "Trivy report was not generated."
+      fi
+    displayName: 'Run Trivy Vulnerability Scan'
+    continueOnError: true
+
+  # 5. Run Salesforce Code Analyzer Scan
+  - bash: |
+      mkdir -p "$(Build.ArtifactStagingDirectory)/security-reports"
+
+      # Runs Recommended rules across the workspace and outputs both HTML and JSON reports
+      sf code-analyzer run \
+        --workspace . \
+        --rule-selector Recommended \
+        --view table \
+        --output-file "$(Build.ArtifactStagingDirectory)/security-reports/sf-code-analyzer-report.html" \
+        --output-file "$(Build.ArtifactStagingDirectory)/security-reports/sf-code-analyzer-report.json" || true
+    displayName: 'Run Salesforce Code Analyzer'
+    continueOnError: true
+
+  # 6. Publish All Security Reports as Pipeline Artifacts
+  - task: PublishBuildArtifacts@1
+    displayName: 'Publish Security Scan Reports'
+    condition: always()
     inputs:
-      languages: 'javascript' # Options: csharp, cpp, go, java, javascript, python, ruby, rust, swift
-
-  # 2. Build your application (Required ONLY for compiled languages like C#, Java, C++, Go)
-  # Skip this step if scanning interpreted languages like Python, JavaScript, or Ruby.
-
-  # 3. Optional: Run Dependency Scanning
-  - task: AdvancedSecurity-Dependency-Scanning@1
-    displayName: 'Dependency Scanning'
-
-  # 4. Run CodeQL Analysis
-  - task: AdvancedSecurity-Codeql-Analyze@1
-    displayName: 'Perform CodeQL Analysis'
+      PathtoPublish: '$(Build.ArtifactStagingDirectory)/security-reports'
+      ArtifactName: 'SecurityReports'
+      publishLocation: 'Container'
