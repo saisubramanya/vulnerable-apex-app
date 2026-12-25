@@ -53,14 +53,14 @@ jobs:
         inputs:
           versionSpec: '22.x'
 
-      - script: python security_scan.py prepare
+      - script: python3 security_scan.py prepare
         displayName: 1. Find and clone first repo
         env:
           SYSTEM_ACCESSTOKEN: $(System.AccessToken)
           ADO_PAT: $(ADO_PAT)   # optional secret variable; see the notes on repo permissions
 
       # succeededOrFailed() lets every scanner report even when an earlier gate fails.
-      - script: python security_scan.py trivy
+      - script: python3 security_scan.py trivy
         displayName: 2. Trivy
         condition: succeededOrFailed()
 
